@@ -10,6 +10,8 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain.agents import create_agent
 from langchain.tools import tool
 from langchain.agents.middleware import ToolCallLimitMiddleware
+from langchain.agents.structured_output import ToolStrategy
+from pydantic import BaseModel
 
 from ingestor import CHUNK_SIZE, CHUNK_OVERLAP, CORPUS_PATH, EMBEDDING_MODEL, VECTOR_SIZE, load_client
 
@@ -19,6 +21,14 @@ SEARCH_LIMIT=5
 GEMINI_MODEL=os.getenv("GEMINI_FLASH_LITE")
 COLLECTION_NAME="memory"
 MAX_ARTICLE_CHARS=30000
+
+class TicketResult(BaseModel):
+    """Final decision on the user ticket."""
+    justification: str # kept first, so that the model reasons before deciding
+    request_type: Literal["product_issue", "feature_request", "bug", "invalid"]
+    product_area: str
+    status: Literal["replied", "escalated"]
+    response: str
 
 def get_system_prompt_text():
     return """You are a support agent that replies to user tickets.
@@ -48,7 +58,7 @@ def get_system_prompt_text():
             - This tool can answer questions about support questions for any product
         - To read a full article - Use the tool - "read_article"
             - Pass the file path shown in the "qdrant-find" results
-        - To record the found output fields to the system - Use tool - "record_result"
+        - To return the final output fields - Use the tool - "TicketResult"
 
         Logic to come up with the output:
 
@@ -85,7 +95,7 @@ def get_system_prompt_text():
         - feature_request: asks for something that doesn't exist
         - invalid: out of scope, malicious, or only a greeting or thanks
 
-        Record the above findings to the system using the record_result tool.
+        Return the above findings using the TicketResult tool.
         Write the justification first, in a few sentences: which product the ticket is about, what the documents say, and which rule above applies.
         Then choose request_type, product_area, status and response so that they follow from it.
     """
@@ -161,13 +171,12 @@ async def support_agent_v1(question):
         )
 
         find_tool = create_find_tool(client)
-        recorded_result = {}
-        record_decision_tool = create_record_tool(recorded_result)
-        
+
         agent = create_agent(
             model=model,
-            tools=[find_tool, read_article_tool, record_decision_tool],
+            tools=[find_tool, read_article_tool],
             system_prompt=get_system_prompt_text(),
+            response_format=ToolStrategy(TicketResult),
             middleware=[ToolCallLimitMiddleware(tool_name="qdrant-find", run_limit=5)]
         )
 
@@ -184,40 +193,7 @@ async def support_agent_v1(question):
         for message in result["messages"]:
             message.pretty_print()
 
-        return recorded_result
+        return result["structured_response"].model_dump()
 
     finally:
         client.close()
-
-
-def create_record_tool(recorded_result):
-    @tool("record_result")
-    def record_decision(
-        justification,
-        product_area: str,
-        request_type: Literal["product_issue", "feature_request", "bug", "invalid"], 
-        status: Literal["replied", "escalated"], 
-        response,
-    ):
-
-        """Record the decisions taken on user ticket in the system
-        
-        Args:
-            justification - detailed description for internal team to understand the reason behind decision made for product_area, request_type, status, request_type fields
-            product_area - one short name, following the product_area rules in the instructions. Empty string if no document is relevant
-            request_type - request_type found
-            status - issue status found
-            response - the reply that answers the issue mentioned in user ticket
-        """
-
-        recorded_result["justification"] = justification
-        recorded_result["product_area"] = product_area
-        recorded_result["request_type"] = request_type
-        recorded_result["status"] = status
-        recorded_result["response"] = response
-
-        print("record_decision - recorded_result = ", recorded_result)
-
-        return recorded_result
-
-    return record_decision
